@@ -1,8 +1,11 @@
 # Part 5. Childhood BMI polygenic score and adult lifestyle
 
-[`Cox_lifestyle_1.5y.R`](Cox_lifestyle_1.5y.R) examines associations of the BMI polygenic score (PGS) at age 1.5 years and five adult lifestyle factors with incident type 2 diabetes in UK Biobank.
+We examined associations of age-specific BMI polygenic scores (PGSs) and five adult lifestyle factors with incident type 2 diabetes in UK Biobank. Each script analyzes one childhood age and saves its results in a separate directory.
 
-Both Cox models include the childhood BMI PGS, sedentary time, smoking, diet, physical activity, sleep duration and covariates. Model 2 also adjusts for the adult BMI PGS.
+- **6 weeks** — [`Cox_lifestyle_6w.R`](Cox_lifestyle_6w.R)
+- **1.5 years** — [`Cox_lifestyle_1.5y.R`](Cox_lifestyle_1.5y.R)
+
+For each age, both Cox models include the childhood BMI PGS, sedentary time, smoking, diet, physical activity, sleep duration and covariates. Model 2 also adjusts for the adult BMI PGS.
 
 ## Results
 
