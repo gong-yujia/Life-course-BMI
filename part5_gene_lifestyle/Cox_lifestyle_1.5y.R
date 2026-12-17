@@ -81,14 +81,13 @@ build_cohort <- function(data_dir, pgs, lifestyle, covariates) {
   if (any(!is.na(outcome$T2DM_event) & !outcome$T2DM_event %in% 0:1)) {
     stop("T2DM_event must use 0 and 1.", call. = FALSE)
   }
-  # The merged PGS table in the original analysis used a left join to covariates.
   joined <- merge(pgs, cov, by = "eid", all.x = TRUE)
   joined <- merge(merge(joined, outcome, by = "eid"), life, by = "eid")
   categorical_covariates <- c("Sex_num", "Genotype_batch_num", "Education_group")
   numeric_covariates <- setdiff(covariates, categorical_covariates)
   check_numeric(joined, c("PGS_1y5m", "PGS_adult", "follow_up_time", "T2DM_event", numeric_covariates))
 
-  # Use the supplied event flags and follow-up duration, as in the original analysis.
+  # Use the supplied event flags and follow-up times. Dates are checked below.
   positive <- joined[!is.na(follow_up_time) & follow_up_time > 0]
   positive[, follow_up_years := follow_up_time / 365.25]
   for (column in categorical_covariates) {
@@ -104,7 +103,7 @@ build_cohort <- function(data_dir, pgs, lifestyle, covariates) {
   }
 
   required <- c("follow_up_years", "T2DM_event", "PGS_1y5m", "PGS_adult", lifestyle_vars, covariates)
-  # Require both PGS in one complete-case cohort before fitting either model.
+  # Both models use the same complete cases, including both PGSs.
   complete <- positive[complete.cases(positive[, ..required])]
   if (!nrow(complete) || !any(complete$T2DM_event == 1L)) {
     stop("The complete-case cohort is empty or contains no T2DM events.", call. = FALSE)
@@ -151,32 +150,6 @@ hazard_ratio <- function(fit, terms) {
   data.table(HR = exp(beta), Lower95 = ci[1], Upper95 = ci[2], P_Wald = 2 * pnorm(-abs(beta / se)))
 }
 
-summarize_fit <- function(fit, id) {
-  fit_summary <- summary(fit)
-  term_table <- fit_summary$coefficients
-  ci_table <- fit_summary$conf.int
-  coefficients <- cbind(id, data.table(
-    Term = rownames(term_table), Beta = unname(term_table[, "coef"]),
-    SE = unname(term_table[, "se(coef)"]), Wald_z = unname(term_table[, "z"]),
-    P_Wald = unname(term_table[, "Pr(>|z|)"]), HR = unname(ci_table[, "exp(coef)"]),
-    Lower95 = unname(ci_table[, "lower .95"]), Upper95 = unname(ci_table[, "upper .95"])
-  ))
-  formula_lines <- deparse(formula(fit), width.cutoff = 100L)
-  statistics <- cbind(id, data.table(
-    N = fit$n, Events = fit$nevent, Parameters = length(coef(fit)), Iterations = fit$iter,
-    LogLik_null = fit$loglik[1], LogLik_fitted = fit$loglik[2], AIC = AIC(fit),
-    Apparent_C_index = unname(fit_summary$concordance[1]), C_index_SE = unname(fit_summary$concordance[2]),
-    Model_LRT_chisq = unname(fit_summary$logtest["test"]), Model_LRT_P = unname(fit_summary$logtest["pvalue"]),
-    Model_Wald_chisq = unname(fit_summary$waldtest["test"]), Model_Wald_P = unname(fit_summary$waldtest["pvalue"]),
-    Model_Score_chisq = unname(fit_summary$sctest["test"]), Model_Score_P = unname(fit_summary$sctest["pvalue"]),
-    Formula = paste(trimws(formula_lines), collapse = " ")
-  ))
-  list(
-    coefficients = coefficients, statistics = statistics,
-    text = c(paste("MODEL", id$Model_ID), formula_lines, capture.output(print(fit_summary, digits = 7L)), "")
-  )
-}
-
 run_t2dm_lifestyle_cox <- function(project_dir,
                                  output_dir = file.path(project_dir, "results", "T2DM_1y5m_lifestyle_reproduction")) {
   old_options <- options(contrasts = c("contr.treatment", "contr.poly"))
@@ -197,16 +170,24 @@ run_t2dm_lifestyle_cox <- function(project_dir,
   data <- cohort$data
   message("Common cohort: ", nrow(data), " participants, ", sum(data$T2DM_event), " events")
 
-  # Panel C provides the reduced model for each of the five corresponding Panel B tests.
+  # Each main model supplies Panel C estimates and the reference for five interaction tests.
   model1_terms <- c("PGS_1y5m", lifestyle$Variable, covariates)
   model_terms <- list(M1 = model1_terms, M2 = c(model1_terms, "PGS_adult"))
-  model_output <- interaction_output <- stratum_output <- list()
+  exposure_terms <- c("PGS_1y5m", paste0(lifestyle$Variable, "Unfavorable"), "PGS_adult")
+  exposure_names <- c("1.5-year BMI PGS", lifestyle$Lifestyle, "Adult BMI PGS")
+  main_output <- interaction_output <- stratum_output <- list()
+
   for (model in names(model_terms)) {
-    main_id <- paste0(model, "_main")
-    main_fit <- fit_cox(data, model_terms[[model]], main_id)
-    model_output[[main_id]] <- summarize_fit(main_fit, data.table(
-      Model_ID = main_id, Model = model, Interaction_lifestyle = "None"
-    ))
+    main_fit <- fit_cox(data, model_terms[[model]], paste0(model, "_main"))
+    selected <- if (model == "M1") setdiff(exposure_terms, "PGS_adult") else exposure_terms
+    sm <- summary(main_fit)
+    main_output[[model]] <- data.table(
+      Model = model, Term = selected,
+      HR = unname(sm$conf.int[selected, "exp(coef)"]),
+      Lower95 = unname(sm$conf.int[selected, "lower .95"]),
+      Upper95 = unname(sm$conf.int[selected, "upper .95"]),
+      P_Wald = unname(sm$coefficients[selected, "Pr(>|z|)"])
+    )
 
     for (i in seq_len(nrow(lifestyle))) {
       variable <- lifestyle$Variable[i]
@@ -220,7 +201,6 @@ run_t2dm_lifestyle_cox <- function(project_dir,
       }
 
       id <- data.table(Model_ID = model_id, Model = model, Interaction_lifestyle = lifestyle$Lifestyle[i])
-      model_output[[model_id]] <- summarize_fit(fit, id)
       lr <- 2 * as.numeric(logLik(fit) - logLik(main_fit))
       if (lr < -1e-7) stop("Negative likelihood gain in ", model_id, call. = FALSE)
       lr <- max(0, lr)
@@ -230,6 +210,7 @@ run_t2dm_lifestyle_cox <- function(project_dir,
         data.table(LR_chisq = lr, df = 1L, P_int = pchisq(lr, df = 1L, lower.tail = FALSE))
       )
 
+      # The unfavorable-group slope is the sum of the PGS and interaction coefficients.
       favorable <- data[[variable]] == "Favorable"
       stratum_output[[model_id]] <- cbind(id, data.table(Variable = variable), rbind(
         cbind(
@@ -241,48 +222,40 @@ run_t2dm_lifestyle_cox <- function(project_dir,
           hazard_ratio(fit, c("PGS_1y5m", term))
         )
       ))
-      message("Completed ", model_id)
     }
   }
 
-  coefficients <- rbindlist(lapply(model_output, "[[", "coefficients"))
-  model_fit <- rbindlist(lapply(model_output, "[[", "statistics"))
+  main_results <- rbindlist(main_output)
   interactions <- rbindlist(interaction_output)
   interactions[, FDR_BH5 := p.adjust(P_int, method = "BH"), by = Model]
   strata <- rbindlist(stratum_output)
-  stopifnot(nrow(model_fit) == 12L, nrow(interactions) == 10L, nrow(strata) == 20L)
+  stopifnot(
+    nrow(main_results) == 13L, nrow(interactions) == 10L, nrow(strata) == 20L,
+    !anyDuplicated(main_results, by = c("Model", "Term")),
+    !anyDuplicated(interactions, by = c("Model", "Variable")),
+    !anyDuplicated(strata, by = c("Model", "Variable", "Group"))
+  )
 
   panel_b <- dcast(
     interactions, Interaction_lifestyle + N + Events ~ Model,
     value.var = c("HR", "Lower95", "Upper95", "P_int", "FDR_BH5")
   )[match(lifestyle$Lifestyle, Interaction_lifestyle)]
 
-  exposure_terms <- c("PGS_1y5m", paste0(lifestyle$Variable, "Unfavorable"), "PGS_adult")
-  exposure_names <- c("1.5-year BMI PGS", lifestyle$Lifestyle, "Adult BMI PGS")
-  main_results <- coefficients[Interaction_lifestyle == "None" & Term %in% exposure_terms]
   main_results[, Exposure := exposure_names[match(Term, exposure_terms)]]
   main_results[, Contrast := fifelse(Term %in% c("PGS_1y5m", "PGS_adult"), "Per SD", "Unfavorable vs favorable")]
   panel_c <- dcast(
     main_results, Exposure + Contrast ~ Model, value.var = c("HR", "Lower95", "Upper95", "P_Wald")
   )[match(exposure_names, Exposure)]
+  stopifnot(!anyNA(panel_b$Interaction_lifestyle), !anyNA(panel_c$Exposure))
 
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   outputs <- list(
-    panel_B_interactions = panel_b, panel_C_main_associations = panel_c, all_coefficients = coefficients,
-    model_fit = model_fit, PGS_by_lifestyle = strata, sample_flow = cohort$flow,
+    panel_B_interactions = panel_b, panel_C_main_associations = panel_c,
+    PGS_by_lifestyle = strata, sample_flow = cohort$flow,
     original_PGS_QC = pgs$qc, lifestyle_coding = lifestyle
   )
   for (name in names(outputs)) fwrite(outputs[[name]], file.path(output_dir, paste0(name, ".csv")), na = "")
-  writeLines(c(
-    "Cox model summaries for 1.5-year BMI PGS and incident T2DM",
-    paste("Common cohort:", nrow(data), "participants and", sum(data$T2DM_event), "events."),
-    "PGS terms use the as-supplied PRS_Z values. Follow-up is the supplied positive number of days / 365.25.",
-    "Reference groups are favorable lifestyle, male, Axiom, and the remainder education group.",
-    "Interaction HR is the unfavorable-group PGS HR divided by the favorable-group PGS HR.",
-    "Interaction P values use a 1-df likelihood-ratio test. BH adjustment uses five tests per model.",
-    "In the CSVs, a zero in a P-value column indicates numerical underflow.",
-    "", unlist(lapply(model_output, "[[", "text"), use.names = FALSE), capture.output(sessionInfo())
-  ), file.path(output_dir, "cox_model_summaries.txt"))
+  writeLines(capture.output(sessionInfo()), file.path(output_dir, "sessionInfo.txt"))
   message("Results saved in ", normalizePath(output_dir))
   invisible(outputs)
 }
