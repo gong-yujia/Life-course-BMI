@@ -1,0 +1,79 @@
+# start Steiger filtering
+
+harmonised_dir <- "/path/02_harmonised"
+prevalence_file <- "/path/data/outcome_prevalence.csv"
+steiger_dir <- "/path/03_steiger_filtered"
+
+library(data.table)
+library(TwoSampleMR)
+
+# load outcome parameters
+# population prevalence
+
+meta <- fread(prevalence_file, colClasses = "character")
+meta[, c("N", "case", "control") := lapply(.SD, function(x)
+  as.numeric(gsub(",", "", x, fixed = TRUE))), .SDcols = c("N", "case", "control")]
+stopifnot(all(grepl("%$", meta$prevalence)))
+# convert percentages to proportions
+meta[, prevalence := as.numeric(sub("%$", "", prevalence)) / 100]
+meta[outcome == "BrCa", outcome := "breastCA"]
+meta[outcome == "PrCa", outcome := "prostateCA"]
+stopifnot(!anyDuplicated(meta$outcome), all(meta$case > 0), all(meta$control > 0),
+  all(meta$case + meta$control == meta$N), all(meta$prevalence > 0 & meta$prevalence < 1))
+
+# reset Steiger columns
+derived <- c("rsq.exposure", "rsq.outcome", "effective_n.exposure",
+  "effective_n.outcome", "steiger_dir", "steiger_pval")
+dir.create(steiger_dir, recursive = TRUE, showWarnings = FALSE)
+summary <- list()
+
+# process outcomes and ages
+for (disease in meta$outcome) {
+  pars <- meta[outcome == disease]
+  folder <- paste0(disease, "_outcome.chr1_22.filtered_ready")
+  files <- list.files(file.path(harmonised_dir, folder),
+    pattern = "_harmonised\\.rds$", full.names = TRUE)
+  if (!length(files)) stop("not found harmonised file：", disease)
+  out_folder <- file.path(steiger_dir, folder)
+  dir.create(out_folder, recursive = TRUE, showWarnings = FALSE)
+
+  for (file in files) {
+    dat <- as.data.frame(readRDS(file))
+    n_harmonised <- nrow(dat)
+    name <- sub("_harmonised\\.rds$", "", basename(file))
+    age <- sub("^clumped_childhood_bmi_nature_metab_2022_", "", name)
+    if (grepl("^clumped_adult_", name)) age <- "adult"
+    message("Steiger：", disease, " / ", age)
+
+    dat[intersect(derived, names(dat))] <- NULL
+    # set exposure parameters
+    dat$units.exposure <- NA_character_
+    # set binary-outcome parameters
+    dat$units.outcome <- "log odds"
+    dat$samplesize.outcome.original <- dat$samplesize.outcome
+    dat$samplesize.outcome <- pars$N
+    dat$ncase.outcome <- pars$case
+    dat$ncontrol.outcome <- pars$control
+    dat$prevalence.outcome <- pars$prevalence
+    dat$counts.source <- "outcome_prevalence.csv_total_counts"
+
+    dat <- dat[dat$mr_keep %in% TRUE, , drop = FALSE]
+    n_usable <- nrow(dat)
+    dat$steiger_dir <- rep(NA, nrow(dat))
+    dat$steiger_pval <- rep(NA_real_, nrow(dat))
+    if (nrow(dat) > 0) dat <- steiger_filtering(dat)
+    # retain Steiger-supported SNPs
+    kept <- dat[dat$steiger_dir %in% TRUE, , drop = FALSE]
+    saveRDS(kept, file.path(out_folder, paste0(age, "_steiger_filtered.rds")))
+
+    summary[[length(summary) + 1L]] <- data.table(
+      age = age, outcome = disease, harmonised = n_harmonised, usable = n_usable,
+      retained = nrow(kept), removed_direction_FALSE = sum(dat$steiger_dir %in% FALSE),
+      unresolved = sum(is.na(dat$steiger_dir)), N = pars$N,
+      ncase = pars$case, ncontrol = pars$control, prevalence = pars$prevalence,
+      removed_SNPs = paste(dat$SNP[dat$steiger_dir %in% FALSE], collapse = ";"),
+      unresolved_SNPs = paste(dat$SNP[is.na(dat$steiger_dir)], collapse = ";"))
+  }
+}
+fwrite(rbindlist(summary), file.path(steiger_dir, "Steiger_summary.tsv"), sep = "\t", na = "NA")
+message("results save in：", steiger_dir)
