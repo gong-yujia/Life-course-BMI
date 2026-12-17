@@ -15,6 +15,7 @@ and that harmonised datasets are stored as `.rds` files.
 part2_UVMR/
 ├── README.md
 ├── run_harmonised.R
+├── Steiger filtering
 ├── UVMR_RAPS.R
 ├── UVMR_basic.R
 ├── UVMR_cml.R
