@@ -1,27 +1,22 @@
-## FLOW-MR analysis (MVMR)
+# Part 3. Multivariable Mendelian randomization with FLOW-MR
 
-This directory contains the script used to perform multivariable Mendelian randomization based on the FLOW-MR framework.
+These scripts use FLOW-MR to estimate the direct effects of childhood BMI on adult disease risk and the indirect effects mediated by BMI at later ages.
 
-### Input data preparation
+## Analyses
 
-Prior to running `run_FLOWMR.R`, input objects required by FLOW-MR were prepared, including:
+- **Two-exposure models** include BMI at one childhood age and in adulthood.
+- **Three-exposure models** include BMI at an earlier childhood age, at 7 or 8 years and in adulthood. They also compare the direct effects of BMI at the two childhood ages.
 
-- `Gamma_hat`: SNP–exposure association estimates across multiple exposures
-- `Sd_hat`: corresponding standard errors
-- `cor_mat`: correlation matrix between exposures
+## Scripts
 
-These objects were constructed from clumped genetic instruments using summary-level data.
-Exposure–exposure correlation matrices (`cor_mat`) were estimated using the GRAPPLE framework, which accounts for sample overlap between GWAS summary statistics. Specifically, correlations
-were derived from overlap coefficients estimated across summary-level data and were used to adjust for correlated estimation errors in the FLOW-MR model.
+For each model, run the GRAPPLE script to prepare the GWAS summary statistics, then run the FLOW-MR script to estimate the effects.
 
-### FLOW-MR implementation
+| Model | Prepare inputs | Fit model |
+| --- | --- | --- |
+| Two exposures | `1.1_grapple_2exp.R` | `2.1_flowmr_2exp.R` |
+| Three exposures | `3.1_grapple_3exp.R` | `4.1_flowmr_3exp.R` |
 
-The script `run_FLOWMR.R` iterates over predefined time points and outcomes, and applies
-the `BayesMediation` function implemented in the FLOWMR package to estimate direct and
-indirect causal effects.
+## Output
 
-### Output
-
-For each outcome and time point, the script generates a summary table containing posterior
-estimates and uncertainty measures, saved as: flowmr_summary_<OUTCOME>_<TIME>.csv.
+For each outcome, the scripts report direct, indirect and total effects of childhood BMI with 95% credible intervals and model convergence diagnostics.
 
