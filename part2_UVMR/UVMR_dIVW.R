@@ -5,7 +5,7 @@ suppressPackageStartupMessages({
   library(MendelianRandomization)
 })
 
-base_dir <- "/Volumes/Elements/part9_revision_check/s2_UVMR/output/03_steiger_filtered"
+base_dir <- "/path/03_steiger_filtered"
 out_dir  <- file.path(dirname(base_dir), "07_MR_divw_results")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
