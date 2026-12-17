@@ -3,105 +3,172 @@
 suppressPackageStartupMessages({
   library(TwoSampleMR)
   library(data.table)
-  library(stringr)
 })
 
-# ----------- Set up paths -------------
-base_dir   <- "."  
-out_dir    <- file.path(base_dir, "MR_basic_results")
+base_dir <- "/Volumes/Elements/part9_revision_check/s2_UVMR/output/03_steiger_filtered"
+out_dir  <- file.path(dirname(base_dir), "05_MR_basic_results")
 dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
-# ----------- Get all outcome subdirectories-------------
 subdirs <- list.dirs(base_dir, recursive = FALSE, full.names = TRUE)
-subdirs <- subdirs[grepl("outcome\\.chr1_22\\.filtered_ready$", basename(subdirs))]
+subdirs <- subdirs[
+  grepl("outcome\\.chr1_22\\.filtered_ready$", basename(subdirs))
+]
 
-if (length(subdirs) == 0) {
-  stop("No *_outcome.chr1_22.filtered_ready directories found. Please check the base_dir.")
+if (!length(subdirs)) {
+  stop("No *_outcome.chr1_22.filtered_ready directories found; check base_dir.")
 }
 
-message("Number of outcome folders to process: ", length(subdirs))
+methods <- c(
+  "mr_ivw"
+)
 
-# ----------- Main loop: process each outcome -----------------
+message("Outcome folders to process: ", length(subdirs))
+
 for (folder in subdirs) {
-  outcome_name <- str_extract(basename(folder), "^[^_]+")  
+  outcome_name <- sub("_.*$", "", basename(folder))
   message("\nProcessing outcome: ", outcome_name)
-
-  rds_files <- list.files(folder, pattern = "_harmonised\\.rds$", full.names = TRUE)
-  if (length(rds_files) == 0) {
-    # If no files, check subdirectories recursively
-    rds_files <- list.files(folder, pattern = "_harmonised\\.rds$", full.names = TRUE, recursive = TRUE)
-  }
-  message("Found harmonised RDS files: ", length(rds_files))
-  if (length(rds_files) == 0) next
-
+  
+  rds_files <- list.files(
+    folder,
+    pattern = "_filtered\\.rds$",
+    full.names = TRUE,
+    recursive = TRUE
+  )
+  message("  Harmonized RDS files found: ", length(rds_files), " files")
+  if (!length(rds_files)) next
+  
   res_list <- list()
-
+  
   for (rds_path in rds_files) {
     fname <- basename(rds_path)
-    exposure_name <- str_remove(fname, "_harmonised\\.rds$")
-    message("Analyzing: ", fname)
-
-    dat <- tryCatch(readRDS(rds_path), error = function(e) { message("Failed to read: ", e$message); NULL })
+    exposure_name <- sub("_filtered\\.rds$", "", fname)
+    message("  Analyzing: ", fname)
+    
+    dat <- tryCatch(
+      readRDS(rds_path),
+      error = function(e) {
+        message("    Read failed: ", e$message)
+        NULL
+      }
+    )
     if (is.null(dat)) next
-
-    # Some objects might be wrapped in list$dat
-    if (!is.data.frame(dat) && !data.table::is.data.table(dat)) {
-      if (is.list(dat) && !is.null(dat$dat)) dat <- dat$dat
+    
+    if (is.list(dat) && !is.data.frame(dat) && !is.null(dat$dat)) {
+      dat <- dat$dat
     }
-    if (is.null(dat) || nrow(dat) == 0) { message("Data is empty, skipping"); next }
-
-    # Basic cleaning
-    need_cols <- c("SNP","beta.exposure","se.exposure","beta.outcome","se.outcome")
-    if (!all(need_cols %in% names(dat))) {
-      message("Missing required columns: ", paste(setdiff(need_cols, names(dat)), collapse=", "))
+    if (!is.data.frame(dat) || nrow(dat) == 0L) {
+      message("    Empty data or not a data frame; skipping")
       next
     }
-
+    
+    required <- c(
+      "SNP", "id.exposure", "id.outcome", "exposure", "outcome",
+      "mr_keep", "beta.exposure", "se.exposure",
+      "beta.outcome", "se.outcome"
+    )
+    missing_cols <- setdiff(required, names(dat))
+    if (length(missing_cols)) {
+      message("    Missing required columns: ", paste(missing_cols, collapse = ", "))
+      next
+    }
+    
     dt <- as.data.table(dat)
-    for (cc in c("beta.exposure","se.exposure","beta.outcome","se.outcome")) {
+    n_raw <- nrow(dt)
+    
+    if (!is.logical(dt$mr_keep)) {
+      message("    mr_keep is not logical; check the RDS; skipping")
+      next
+    }
+    
+    # retain usable SNPs
+    dt <- dt[mr_keep %in% TRUE]
+    n_mr_keep <- nrow(dt)
+    
+    for (cc in c(
+      "beta.exposure", "se.exposure",
+      "beta.outcome", "se.outcome"
+    )) {
       suppressWarnings(dt[, (cc) := as.numeric(get(cc))])
     }
-    dt <- dt[is.finite(beta.exposure) & is.finite(se.exposure) &
-             is.finite(beta.outcome)  & is.finite(se.outcome)]
-    dt <- unique(dt, by = "SNP")
-
-    if (nrow(dt) < 2) { message("Less than 2 valid SNPs, skipping"); next }
-
-    # TwoSampleMR::mr requires harmonised standard columns; no renaming done here
-    nsnp_here <- length(unique(dt$SNP))
-
-    # Run basic MR methods
-    mrdf <- tryCatch(
-      {
-        mr(dt,
-           method_list = c(
-             "mr_ivw"
-           )
-        )
-      },
-      error = function(e) { message("mr() error: ", e$message); NULL }
+    
+    dt <- dt[
+      !is.na(SNP) & nzchar(as.character(SNP)) &
+        !is.na(id.exposure) & !is.na(id.outcome) &
+        is.finite(beta.exposure) & is.finite(se.exposure) &
+        is.finite(beta.outcome) & is.finite(se.outcome) &
+        se.exposure > 0 & se.outcome > 0
+    ]
+    
+    # check duplicate SNPs
+    dt <- unique(dt)
+    key_cols <- c("id.exposure", "id.outcome", "SNP")
+    if (anyDuplicated(dt, by = key_cols)) {
+      message("    Conflicting duplicate SNP records within an exposure-outcome pair; check data; skipping")
+      next
+    }
+    
+    message(
+      "    Original rows: ", n_raw,
+      "；mr_keep=TRUE：", n_mr_keep,
+      "; after numeric checks: ", nrow(dt)
     )
-    if (is.null(mrdf) || nrow(mrdf) == 0) { next }
-
+    
+    if (nrow(dt) < 2L) {
+      message("    Fewer than 2 usable rows; skipping")
+      next
+    }
+    
+    # count SNPs by pair
+    input_counts <- dt[
+      , .(n_input_snps = uniqueN(SNP)),
+      by = .(id.exposure, id.outcome)
+    ]
+    
+    # start IVW
+    mrdf <- tryCatch(
+      TwoSampleMR::mr(as.data.frame(dt), method_list = methods),
+      error = function(e) {
+        message("    mr() failed: ", e$message)
+        NULL
+      }
+    )
+    if (is.null(mrdf) || nrow(mrdf) == 0L) next
+    
     mrdf <- as.data.table(mrdf)
+    
+    # merge SNP counts
+    mrdf <- merge(
+      mrdf, input_counts,
+      by = c("id.exposure", "id.outcome"),
+      all.x = TRUE,
+      sort = FALSE
+    )
     mrdf[, `:=`(
       exposure_file = exposure_name,
-      outcome_dir   = outcome_name,
-      nsnp          = nsnp_here
+      outcome_dir   = outcome_name
     )]
-
-    res_list[[length(res_list) + 1]] <- mrdf
+    
+    if (any(
+      !is.na(mrdf$nsnp) &
+      !is.na(mrdf$n_input_snps) &
+      mrdf$nsnp != mrdf$n_input_snps
+    )) {
+      message("    Note: some methods returned nsnp different from the input SNP count; check output")
+    }
+    
+    res_list[[length(res_list) + 1L]] <- mrdf
   }
-
-  # Save results for the current outcome
-  if (length(res_list) > 0) {
+  
+  if (length(res_list)) {
     final_df <- rbindlist(res_list, fill = TRUE)
-    out_path <- file.path(out_dir, paste0("MR_basic_", outcome_name, ".csv"))
+    out_path <- file.path(
+      out_dir, paste0("MR_basic_", outcome_name, ".csv")
+    )
     fwrite(final_df, out_path)
-    message("Saved: ", out_path, " (", nrow(final_df), " rows)")
+    message("  Saved: ", out_path, "（", nrow(final_df), " rows)")
   } else {
-    message("No valid results for: ", outcome_name)
+    message("  No valid results: ", outcome_name)
   }
 }
 
-message("\nAll tasks completed. Results saved in ", out_dir)
+message("\nAll complete: ", out_dir)
