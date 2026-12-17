@@ -1,13 +1,11 @@
-# prscs_array.slurm
-This directory contains a SLURM script for estimating SNP effect size weights using PRS-CS. The script is designed to run PRS-CS chromosome-wise (chr1–22) for a given time point using GWAS summary statistics.
+# Part 4. Polygenic score construction for childhood BMI
 
-# Cox_analysis.R
-This repository contains the code for conducting Cox regression analyses on polygenic risk scores (PGS) across multiple time points. The analysis evaluates the association between PGS and various outcomes, adjusting for key covariates.
+We constructed separate polygenic scores (PGSs) for BMI at **6 weeks** and **1.5 years** using age-specific GWAS summary statistics from the Norwegian Mother, Father and Child Cohort Study (MoBa).
 
-## Key Features:
-- Adjusts for age, genotyping batch, and principal components.
-- Stratifies PGS into low, intermediate, and high risk groups.
-- Outputs HR, CI, and p-values for each outcome.
-- **Gender-specific PGS for Prostate Cancer and Breast Cancer**:
-  - For **prostate cancer** and **breast cancer**, gender-specific PGS files are used, with separate calculations for males and females.
-  - **Sex is not included as a covariate** in the model for these specific cancers, as the PGS already accounts for the gender difference.
+## Script
+
+For each age, [`prscs_array.slurm`](prscs_array.slurm) runs PRS-CS on chromosomes 1–22, one chromosome per job, with the global shrinkage parameter fixed at φ = 0.01.
+
+## Output
+
+We used the chromosome-specific SNP weights from PRS-CS to calculate each age-specific BMI PGS for UK Biobank participants.
