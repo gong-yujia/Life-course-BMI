@@ -11,7 +11,7 @@
 #SBATCH --error=%x_%A_%a.err
 
 CHR=${SLURM_ARRAY_TASK_ID}      # 1-22
-TIMEPOINT="time"                # e.g. 7years, 8years
+TIMEPOINT="time"                # e.g. 6weeks or 1.5years (match the GWAS summary statistics filename)
 
 PRScs_py="/path/to/PRScs/PRScs.py"
 REF_DIR="/path/to/ldblk_ukbb_eur"
