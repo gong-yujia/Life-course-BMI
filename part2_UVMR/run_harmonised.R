@@ -1,286 +1,178 @@
-#!/usr/bin/env Rscript
+# select IVs and harmonize
 
-suppressPackageStartupMessages({
-  library(data.table)
-  library(TwoSampleMR)
-  library(ieugwasr)
-  library(tools)
-})
+project_dir <- "/path/part9_revision_check"
+child_dir <- file.path(project_dir, "s0_data/exposure/Moba")
+adult_file <- file.path(project_dir, "s0_data/exposure/adult_BMI/cleaned_adult_BMI_rmUKB.tsv")
+outcome_dir <- file.path(project_dir, "s0_data/outcome")
+reference_bfile <- file.path(project_dir, "s0_data/ref_panel/EUR") # PLINK prefix
+plink <- "/usr/local/bin/plink"
+output_base <- file.path(project_dir, "s2_UVMR/output")
 
-# --------------------------- 0. Global settings ---------------------------
-options(datatable.fread.datatable = FALSE)   
-na_vec <- c(".", "NA", "")
-msg <- function(...) message(format(Sys.time(), "[%H:%M:%S] "), ...)
+# set parameters
+child_p <- 1e-5            # F filter before clumping
+adult_p <- 5e-8            # F filter after clumping
+ld_r2 <- 0.001
+ld_kb <- 10000
+f_min <- 10
+harmonise_action <- 2
+child_min_pval <- 1e-200   
+adult_min_pval <- 1e-300   
+adult_clump_p2 <- 1        
+plink_memory_mb <- 2048
+plink_threads <- 2
 
-# Keep only standard single nucleotide alleles
-keep_snps <- function(dt, ea = "EA", nea = "NEA") {
-  dt[
-    nchar(get(ea))  == 1 & get(ea)  %in% c("A","T","C","G") &
-      nchar(get(nea)) == 1 & get(nea) %in% c("A","T","C","G")
-  ]
+library(data.table)
+library(TwoSampleMR)
+setDTthreads(2)
+na_values <- c(".", "NA", "")
+base_alleles <- c("A", "T", "C", "G")
+ages <- c("birth", "6weeks", "3months", "6months", "8months", "1year", "1y5m", "2years", "3years", "5years", "7years", "8years", "adult")
+outcomes <- c("AD", "CAD", "CRC", "HF", "MS", "PD", "T2DM", "breastCA", "prostateCA")
+
+# read GWAS data
+read_gwas <- function(path) {
+  columns <- names(fread(path, nrows = 0))
+  needed <- c("RSID", "CHR", "BP", "EA", "NEA", "EAF", "BETA", "SE", "P", "N")
+  x <- fread(path, select = columns[toupper(trimws(columns)) %in% needed], na.strings = na_values)
+  setnames(x, toupper(trimws(names(x))))
+  nums <- intersect(c("BETA", "SE", "P", "N", "EAF"), names(x))
+  x[, (nums) := lapply(.SD, as.numeric), .SDcols = nums]
+  x[, RSID := tolower(gsub("[[:space:]]", "", RSID))]
+  x
 }
 
-# --------------------------- 1. Parameter paths ---------------------------
-# Replace with relative paths or placeholders
-plink_path  <- "path/to/plink"  
-bfile_path  <- "path/to/reference_LD/"  
-p_threshold <- 1e-5
-clump_kb    <- 10000
-clump_r2    <- 0.001
+format_mr <- function(x, type, label, min_p) {
+  z <- format_data(as.data.frame(x), type = type, snp_col = "RSID",
+    beta_col = "BETA", se_col = "SE", effect_allele_col = "EA", other_allele_col = "NEA",
+    eaf_col = "EAF", pval_col = "P", samplesize_col = "N", min_pval = min_p)
+  z[[type]] <- label
+  z[[paste0("id.", type)]] <- label
+  z
+}
 
-# Current directory for exposure
-exposure_root <- "."   
-output_dir    <- file.path(exposure_root, "clump_result", "1e-5")
-dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+run_dir <- file.path(output_base, format(Sys.time(), "run_%Y%m%d_%H%M%S"))
+if (dir.exists(run_dir)) stop("existence：", run_dir)
+iv_dir <- file.path(run_dir, "01_iv")
+harmonised_dir <- file.path(run_dir, "02_harmonised")
+dir.create(iv_dir, recursive = TRUE)
+dir.create(harmonised_dir, recursive = TRUE)
 
-outcome_dir   <- "path/to/outcome/" 
-outcome_files <- list.files(outcome_dir, pattern = "outcome\\.chr1_22\\.filtered\\.tsv$", full.names = TRUE)
-if (length(outcome_files) == 0) stop("No outcome files found")
+# start IV selection
+ivs <- list()
+iv_summary <- list()
+for (age in ages) {
+  message("filter IV：", age)
+  exposure_file <- if (age == "adult") adult_file else
+    file.path(child_dir, paste0("cleaned_childhood_bmi_nature_metab_2022_", age, ".tsv"))
+  dat <- read_gwas(exposure_file)
+  p_limit <- if (age == "adult") adult_p else child_p
 
-# --------------------------- 2. Exposure files ---------------------------
-# Replace with actual exposure data file path
-exposure_files <- list.files(exposure_root, pattern = "^cleaned_.*\\.tsv$", full.names = TRUE)
-if (!length(exposure_files)) stop("No cleaned_*.tsv files found")
-
-# --------------------------- 3. Clumping ---------------------------
-iv_summary <- data.frame(file = character(), n_IV = integer(), mean_F = numeric(), stringsAsFactors = FALSE)
-
-for (file in exposure_files) {
-  msg("Processing exposure: ", basename(file))
-  
-  df <- tryCatch({
-    dat <- fread(file, na.strings = na_vec)
-    setDT(dat)
-    setnames(dat, names(dat), toupper(trimws(names(dat))))
-    num_cols <- intersect(c("BETA","SE","P","N","EAF"), names(dat))
-    if (length(num_cols)) dat[, (num_cols) := lapply(.SD, as.numeric), .SDcols = num_cols]
-    dat
-  }, error = function(e) { msg("Cannot read: ", e$message); NULL })
-  if (is.null(df)) next
-  
-  required_cols <- c("RSID","BETA","SE","P","N","EA","NEA","EAF")
-  if (!all(required_cols %in% names(df))) {
-    msg("Missing columns, skipping: ", basename(file))
-    iv_summary <- rbind(iv_summary, data.frame(file = basename(file), n_IV = 0, mean_F = NA))
-    next
-  }
-  
-  # P value threshold + F-statistic > 10 + standard alleles
-  df <- df[df$P < p_threshold, ]
-  df[, F_STAT := (BETA/SE)^2]
-  df <- df[F_STAT > 10]
-  df <- keep_snps(df)
-  if (!nrow(df)) {
-    msg("No valid SNPs after filtering")
-    iv_summary <- rbind(iv_summary, data.frame(file = basename(file), n_IV = 0, mean_F = NA))
-    next
-  }
-  
-  # Format data for clumping
-  dat <- format_data(as.data.frame(df), type = "exposure",
-                     snp_col = "RSID", beta_col = "BETA", se_col = "SE",
-                     eaf_col = "EAF", effect_allele_col = "EA", other_allele_col = "NEA",
-                     pval_col = "P", samplesize_col = "N")
-  setDT(dat)
-  dat[, `:=`(rsid = SNP, pval = pval.exposure, id = id.exposure)]
-  
-  # Clumping (clump_p = p_threshold)
-  clumped <- tryCatch(
-    ld_clump_local(dat, bfile = bfile_path, plink_bin = plink_path,
-                   clump_kb = clump_kb, clump_r2 = clump_r2, clump_p = p_threshold),
-    error = function(e) { msg("Clumping failed: ", e$message); NULL }
-  )
-  
-  raw_name <- file_path_sans_ext(basename(file))
-  prefix   <- sub("^cleaned_", "", raw_name)
-  out_path <- file.path(output_dir, paste0("clumped_", prefix, ".txt"))
-  
-  if (!is.null(clumped) && nrow(clumped)) {
-    setDT(clumped)
-    req  <- c("SNP","P","A1","A2","BP","CHR")
-    have <- intersect(req, names(clumped))
-    if (!length(have)) {
-      msg("Clumped output missing critical columns (SNP/P/BP/CHR); skipping save")
-      iv_summary <- rbind(iv_summary, data.frame(file = basename(file), n_IV = 0, mean_F = NA))
-      next
-    }
-    clumped <- clumped[, ..have]
-    clumped <- clumped[!is.na(SNP)]
-    clumped <- clumped[!duplicated(SNP)]
-    if (!nrow(clumped)) {
-      msg("No SNPs after cleaning clumped output")
-      iv_summary <- rbind(iv_summary, data.frame(file = basename(file), n_IV = 0, mean_F = NA))
-      next
-    }
-    
-    fwrite(clumped, out_path, sep = "\t")
-    msg("Saved → ", out_path)
-    
-    # mean_F
-    iv_summary <- rbind(
-      iv_summary,
-      data.frame(
-        file   = basename(file),
-        n_IV   = nrow(clumped),
-        mean_F = round(
-          mean(
-            merge(clumped, df[, .(RSID, F_STAT)], by.x = "SNP", by.y = "RSID",
-                  all.x = FALSE, all.y = FALSE)$F_STAT,
-            na.rm = TRUE
-          ),
-          2
-        )
-      )
-    )
+  if (age == "adult") {
+    stopifnot(all(is.finite(dat$P) & dat$P >= 0 & dat$P <= 1))
+    candidates <- dat[P <= adult_p]
+    # check adult IVs
+    stopifnot(!anyDuplicated(candidates$RSID), all(grepl("^rs[0-9]+$", candidates$RSID)),
+      all(candidates$EA %in% base_alleles), all(candidates$NEA %in% base_alleles),
+      all(candidates$EA != candidates$NEA), all(is.finite(candidates$BETA)),
+      all(is.finite(candidates$SE) & candidates$SE > 0),
+      all(is.finite(candidates$EAF) & candidates$EAF > 0 & candidates$EAF < 1),
+      all(is.finite(candidates$N) & candidates$N > 3))
+    clump_dat <- candidates[, .(SNP = RSID, P)]
   } else {
-    msg("No SNPs after clumping")
-    iv_summary <- rbind(iv_summary, data.frame(file = basename(file), n_IV = 0, mean_F = NA))
+    candidates <- dat[P < child_p]
+    candidates[, F_STAT := (BETA / SE)^2]
+    # filter childhood IVs
+    candidates <- candidates[F_STAT > f_min & EA %in% base_alleles & NEA %in% base_alleles]
+    formatted <- as.data.table(format_mr(candidates, "exposure", age, child_min_pval))
+    clump_dat <- formatted[, .(SNP, P = pval.exposure)]
   }
+  rm(dat); invisible(gc())
+  if (!nrow(clump_dat)) stop(age, "Candidates who did not meet the screening criteria SNP")
+
+  clump_input <- file.path(iv_dir, paste0(age, "_clump_input.tsv"))
+  prefix <- file.path(iv_dir, age)
+  fwrite(clump_dat, clump_input, sep = "\t")
+  args <- c("--bfile", reference_bfile, "--clump", clump_input,
+    "--clump-p1", p_limit, "--clump-r2", ld_r2, "--clump-kb", ld_kb)
+  if (age == "adult") args <- c(args, "--clump-p2", adult_clump_p2)
+  args <- c(args, "--memory", plink_memory_mb, "--threads", plink_threads, "--out", prefix)
+  status <- system2(plink, vapply(as.character(args), shQuote, character(1)))
+  if (status != 0 || !file.exists(paste0(prefix, ".clumped"))) stop(age, " PLINK clumping fail")
+  selected <- fread(paste0(prefix, ".clumped"))$SNP
+  iv <- candidates[RSID %in% selected][!duplicated(RSID)]
+  iv[, F_STAT := (BETA / SE)^2]
+  if (age == "adult") iv <- iv[F_STAT > f_min]
+  if (!nrow(iv)) stop(age, "Unrestricted IV")
+  ivs[[age]] <- iv
+  fwrite(iv, file.path(iv_dir, paste0(age, "_IV.tsv")), sep = "\t", na = "NA")
+  iv_summary[[age]] <- data.table(age = age, candidates = nrow(clump_dat), clumped = length(selected),
+    final_IV = nrow(iv), mean_F = mean(iv$F_STAT), min_F = min(iv$F_STAT))
 }
+fwrite(rbindlist(iv_summary), file.path(iv_dir, "IV_summary.tsv"), sep = "\t")
 
-# Write IV summary
-fwrite(iv_summary, file.path(output_dir, "clumping_IV_count_summary.txt"), sep = "\t")
-msg("Clumping summary saved")
+# prepare EUR allele frequencies
+all_snps <- unique(unlist(lapply(ivs, function(x) x$RSID), use.names = FALSE))
+snp_file <- file.path(iv_dir, "all_IV_snps.txt")
+writeLines(all_snps, snp_file)
+freq_prefix <- file.path(iv_dir, "EUR_IV_frequency")
+args <- c("--bfile", reference_bfile, "--extract", snp_file, "--freq", "counts",
+  "--memory", plink_memory_mb, "--threads", plink_threads, "--out", freq_prefix)
+status <- system2(plink, vapply(as.character(args), shQuote, character(1)))
+if (status != 0 || !file.exists(paste0(freq_prefix, ".frq.counts"))) stop("EUR frequency extraction failed")
+freq <- fread(paste0(freq_prefix, ".frq.counts"))
 
-# ---------------- 4. Harmonise + Steiger ----------------
-clumped_files <- list.files(output_dir, "^clumped_.*\\.txt$", full.names = TRUE)
+# start harmonizing
+harmonise_summary <- list()
+for (disease in outcomes) {
+  message("Coordinated Outcome：", disease)
+  y <- read_gwas(file.path(outcome_dir, paste0(disease, "_outcome.chr1_22.filtered.tsv")))
+  no_eaf <- !"EAF" %in% names(y)
+  if (no_eaf) y[, EAF := NA_real_]
+  y <- y[RSID %in% all_snps]
+  folder <- file.path(harmonised_dir, paste0(disease, "_outcome.chr1_22.filtered_ready"))
+  dir.create(folder)
 
-steiger_summary <- data.table(
-  outcome = character(), exposure = character(),
-  n_before = integer(), n_after = integer(), n_removed = integer(),
-  removed_snps = character()
-)
+  for (age in ages) {
+    x <- ivs[[age]]
+    min_p <- if (age == "adult") adult_min_pval else child_min_pval
+    exp_dat <- format_mr(x, "exposure", age, min_p)
+    out_dat <- format_mr(y[RSID %in% x$RSID], "outcome", disease, min_p)
+    # check effect estimates
+    exp_dat <- exp_dat[is.finite(exp_dat$beta.exposure) & is.finite(exp_dat$se.exposure) &
+      !is.na(exp_dat$effect_allele.exposure) & !is.na(exp_dat$other_allele.exposure), ]
+    out_dat <- out_dat[is.finite(out_dat$beta.outcome) & is.finite(out_dat$se.outcome) &
+      !is.na(out_dat$effect_allele.outcome) & !is.na(out_dat$other_allele.outcome), ]
+    if (!nrow(exp_dat) || !nrow(out_dat)) stop(age, " / ", disease, "No valid SNP matches found")
+    h <- harmonise_data(exp_dat, out_dat, action = harmonise_action)
+    h <- h[is.finite(h$beta.exposure) & is.finite(h$se.exposure) &
+      is.finite(h$beta.outcome) & is.finite(h$se.outcome), ]
+    if (!nrow(h)) stop(age, " / ", disease, " No valid SNP after harmonization")
+    h$F.exposure <- (h$beta.exposure / h$se.exposure)^2
+    h$eaf.outcome.source <- "outcome_GWAS"
 
-for (outcome_file in outcome_files) {
-  outcome_name <- file_path_sans_ext(basename(outcome_file))
-  msg("Processing outcome: ", outcome_name)
-  
-  # outcome
-  outcome_raw <- fread(outcome_file, na.strings = na_vec)
-  setDT(outcome_raw)
-  setnames(outcome_raw, names(outcome_raw), toupper(trimws(names(outcome_raw))))
-  has_eaf <- "EAF" %in% names(outcome_raw)
-  oc_num  <- intersect(c("BETA","SE","P","N","EAF"), names(outcome_raw))
-  if (length(oc_num)) outcome_raw[, (oc_num) := lapply(.SD, as.numeric), .SDcols = oc_num]
-  
-  outcome_dat <- tryCatch(
-    format_data(as.data.frame(outcome_raw), type = "outcome",
-                snp_col = "RSID", beta_col = "BETA", se_col = "SE",
-                effect_allele_col = "EA", other_allele_col = "NEA",
-                pval_col = "P",
-                eaf_col = if (has_eaf) "EAF" else NULL,
-                samplesize_col = "N"),
-    error = function(e) { msg("Outcome format_data failed: ", e$message); NULL }
-  )
-  if (is.null(outcome_dat)) next
-  setDT(outcome_dat)  # <<< Key: convert to data.table for column selection
-  
-  outcome_dat <- outcome_dat[
-    is.finite(beta.outcome) & is.finite(se.outcome) &
-      !is.na(effect_allele.outcome) & !is.na(other_allele.outcome)
-  ]
-  if (!nrow(outcome_dat)) { msg("Outcome data is empty, skipping"); next }
-  
-  result_dir <- file.path(output_dir, paste0(outcome_name, "_ready"))
-  dir.create(result_dir, showWarnings = FALSE)
-  
-  for (cf in clumped_files) {
-    exp_name <- file_path_sans_ext(basename(cf))
-    msg("Harmonising: ", exp_name)
-    
-    clumped_dt <- fread(cf, na.strings = na_vec)
-    if (!("SNP" %in% names(clumped_dt))) { msg("Clumped file missing SNP column: ", cf); next }
-    clumped_snps <- unique(na.omit(clumped_dt[["SNP"]]))
-    if (!length(clumped_snps)) { msg("Clumped SNP list is empty"); next }
-    
-    cleaned_file <- file.path(exposure_root, paste0("cleaned_", sub("^clumped_", "", exp_name), ".tsv"))
-    if (!file.exists(cleaned_file)) { msg("Exposure file not found: ", cleaned_file); next }
-    
-    # exposure
-    exp_raw <- fread(cleaned_file, na.strings = na_vec)
-    setDT(exp_raw)
-    setnames(exp_raw, names(exp_raw), toupper(trimws(names(exp_raw))))
-    ex_num <- intersect(c("BETA","SE","P","N","EAF"), names(exp_raw))
-    if (length(ex_num)) exp_raw[, (ex_num) := lapply(.SD, as.numeric), .SDcols = ex_num]
-    
-    exp_dat <- tryCatch(
-      format_data(as.data.frame(exp_raw), type = "exposure",
-                  snp_col = "RSID", beta_col = "BETA", se_col = "SE",
-                  eaf_col = "EAF", effect_allele_col = "EA", other_allele_col = "NEA",
-                  pval_col = "P", samplesize_col = "N"),
-      error = function(e) { msg("Exposure format_data failed: ", e$message); NULL }
-    )
-    if (is.null(exp_dat)) next
-    setDT(exp_dat)  # <<< Key: convert to data.table
-    
-    exp_dat <- exp_dat[exp_dat$SNP %in% clumped_snps, ]
-    exp_dat <- exp_dat[
-      is.finite(beta.exposure) & is.finite(se.exposure) &
-        !is.na(effect_allele.exposure) & !is.na(other_allele.exposure)
-    ]
-    if (nrow(exp_dat) == 0) { msg("No matching SNPs in exposure data"); next }
-    
-    # harmonise
-    hdat <- tryCatch(
-      harmonise_data(exp_dat, outcome_dat, action = 2),
-      error = function(e) { msg("Harmonisation failed: ", e$message); NULL }
-    )
-    if (is.null(hdat)) next
-    setDT(hdat)  # <<< Key: convert to data.table
-    
-    hdat <- hdat[
-      is.finite(beta.exposure) & is.finite(se.exposure) &
-        is.finite(beta.outcome)  & is.finite(se.outcome)
-    ]
-    if (!nrow(hdat)) { msg("Harmonised data is empty, skipping"); next }
-    
-    # Steiger (only when outcome contains EAF)
-    if (has_eaf) {
-      before_n   <- nrow(hdat)
-      before_snp <- hdat$SNP
-      
-      hdat <- tryCatch(
-        steiger_filtering(hdat),
-        error = function(e) { msg("Steiger filtering failed: ", e$message); hdat }
-      )
-      
-      after_n <- nrow(hdat)
-      removed <- setdiff(before_snp, hdat$SNP)
-      
-      # Global summary
-      steiger_summary <- rbind(
-        steiger_summary,
-        data.table(
-          outcome = outcome_name,
-          exposure = exp_name,
-          n_before = before_n,
-          n_after  = after_n,
-          n_removed = before_n - after_n,
-          removed_snps = if (length(removed)) paste(removed, collapse = ",") else ""
-        ),
-        fill = TRUE
-      )
-      if (length(removed)) {
-        fwrite(data.table(SNP = removed),
-               file.path(result_dir, paste0(exp_name, "_steiger_removed_snps.tsv")),
-               sep = "\t")
+    if (no_eaf) {
+      i <- match(h$SNP, freq$SNP)
+      ea <- h$effect_allele.outcome; oa <- h$other_allele.outcome
+      a1 <- freq$A1[i]; a2 <- freq$A2[i]; af <- freq$C1[i] / (freq$C1[i] + freq$C2[i])
+      eaf <- rep(NA_real_, nrow(h))
+      for (strand in c("original", "complement")) {
+        e <- if (strand == "original") ea else chartr("ACGT", "TGCA", ea)
+        o <- if (strand == "original") oa else chartr("ACGT", "TGCA", oa)
+        j <- which(is.na(eaf) & e == a1 & o == a2); eaf[j] <- af[j]
+        j <- which(is.na(eaf) & e == a2 & o == a1); eaf[j] <- 1 - af[j]
       }
-    } else {
-      msg("Missing EAF → skipping Steiger filtering")
+      h$eaf.outcome <- eaf
+      h$eaf.outcome.source <- ifelse(is.na(eaf), "unresolved", "EUR_reference_after_harmonisation")
     }
-    
-    # Save
-    saveRDS(hdat, file.path(result_dir, paste0(exp_name, "_harmonised.rds")))
-    msg("Saved harmonised: ", exp_name)
+
+    name <- if (age == "adult") "clumped_adult_bmi_rmukb_harmonised.rds" else
+      paste0("clumped_childhood_bmi_nature_metab_2022_", age, "_harmonised.rds")
+    saveRDS(h, file.path(folder, name))
+    harmonise_summary[[paste(age, disease)]] <- data.table(age = age, outcome = disease,
+      selected_IV = nrow(x), matched = nrow(h), usable = sum(h$mr_keep %in% TRUE),
+      excluded = sum(!(h$mr_keep %in% TRUE)))
   }
+  rm(y); invisible(gc())
 }
-
-# Write Steiger global summary
-if (nrow(steiger_summary)) {
-  fwrite(steiger_summary, file.path(output_dir, "steiger_summary_all.tsv"), sep = "\t")
-  msg("Steiger summary saved → steiger_summary_all.tsv")
-} else {
-  msg("No Steiger executed (possibly all outcomes lack EAF), skipping steiger_summary_all.tsv")
-}
-
-msg("All outcome analyses completed!")
+fwrite(rbindlist(harmonise_summary), file.path(harmonised_dir, "harmonise_summary.tsv"), sep = "\t")
+message("results save in：", run_dir)
